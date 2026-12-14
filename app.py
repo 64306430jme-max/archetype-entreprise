@@ -1,20 +1,111 @@
+import datetime
 import io
+import json
+import os
 import re
 import textwrap
-import streamlit as st
-import pandas as pd
-import numpy as np
+from typing import Any, Dict, List, Optional
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Rectangle
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.patches import FancyBboxPatch, Rectangle
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+try:
+    from supabase import create_client
+except Exception:
+    create_client = None
 
 st.set_page_config(
     page_title="Archétype Entreprise — DAF externalisé & Pilotage BFR",
     page_icon="🏢",
     layout="wide"
 )
+
+from auth_portail import exiger_connexion
+
+utilisateur = exiger_connexion(
+    plateforme_slug="archetype_entreprise",
+    titre_plateforme="ARCHÉTYPE ENTREPRISE",
+)
+user_email = (utilisateur.get("email") or "").strip().lower()
+est_admin = bool(utilisateur.get("est_admin", False))
+
+
+# ==========================================
+# 0. CONNEXION & SAUVEGARDE SUPABASE
+# ==========================================
+def _get_secret_or_env(key: str) -> str:
+    try:
+        if key in st.secrets and st.secrets[key]:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.environ.get(key, "").strip()
+
+
+@st.cache_resource
+def init_supabase_client() -> Optional[Any]:
+    url = _get_secret_or_env("SUPABASE_URL")
+    key = _get_secret_or_env("SUPABASE_KEY")
+    if not url or not key or create_client is None:
+        return None
+    try:
+        return create_client(url, key)
+    except Exception:
+        return None
+
+
+def lister_dossiers_ent(client: Any, owner_email: str) -> List[Dict[str, Any]]:
+    if client is None or not owner_email:
+        return []
+    try:
+        resp = (
+            client.table("sauvegardes_outils")
+            .select("id, nom_dossier, donnees, updated_at")
+            .eq("plateforme_slug", "archetype_entreprise")
+            .eq("owner_email", owner_email.strip().lower())
+            .order("updated_at", desc=True)
+            .execute()
+        )
+        return getattr(resp, "data", None) or []
+    except Exception:
+        return []
+
+
+def sauvegarder_dossier_ent(client: Any, owner_email: str, nom_dossier: str, donnees: Dict[str, Any]) -> bool:
+    if client is None or not owner_email or not nom_dossier.strip():
+        return False
+    payload_clean = json.loads(json.dumps(donnees, default=str))
+    row = {
+        "plateforme_slug": "archetype_entreprise",
+        "owner_email": owner_email.strip().lower(),
+        "nom_dossier": nom_dossier.strip(),
+        "donnees": payload_clean,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    try:
+        client.table("sauvegardes_outils").upsert(
+            row, on_conflict="plateforme_slug,owner_email,nom_dossier"
+        ).execute()
+        return True
+    except Exception:
+        return False
+
+
+def supprimer_dossier_ent(client: Any, dossier_id: str) -> bool:
+    if client is None or not dossier_id:
+        return False
+    try:
+        client.table("sauvegardes_outils").delete().eq("id", dossier_id).execute()
+        return True
+    except Exception:
+        return False
+
 
 # ==========================================
 # 1. RÉFÉRENTIEL & SEUILS PME (Comptabilité Commerciale / Banque de France)
@@ -33,6 +124,7 @@ def get_normes_pme(secteur):
     else:
         return {"type_court": "Transverse PME", "bfr_jours": 45, "dso_max": 45, "dpo_min": 45, "dio_max": 30, "mcv_cible": 50.0, "ebe_cible": 10.0, "levier_dette_max": 3.0}
 
+
 def afficher_synthese_unique(titre, constat, points_appui, leviers_budget):
     st.markdown("---")
     with st.container(border=True):
@@ -41,10 +133,12 @@ def afficher_synthese_unique(titre, constat, points_appui, leviers_budget):
         st.markdown(f"**2. Force & Vulnérabilité (Points d'appui) :** {points_appui}")
         st.markdown(f"**3. Arbitrages & Recommandations DG :** {leviers_budget}")
 
+
 def afficher_aide_pedagogique_onglet(titre_aide, points_cles):
     with st.expander(f"💡 DAF Pédagogique — {titre_aide}", expanded=False):
         for notion, explication in points_cles:
             st.markdown(f"* **{notion} :** {explication}")
+
 
 # ==========================================
 # 2. MOTEUR D'INGESTION FEC / BALANCE PME
@@ -53,25 +147,32 @@ def _read_tabular_file(file_obj):
     name = getattr(file_obj, "name", "balance.csv")
     raw = file_obj.getvalue() if hasattr(file_obj, "getvalue") else file_obj.read()
     if name.lower().endswith((".xlsx", ".xls")):
-        try: return pd.read_excel(io.BytesIO(raw))
-        except Exception: return None
+        try:
+            return pd.read_excel(io.BytesIO(raw))
+        except Exception:
+            return None
     for enc in ("utf-8", "latin-1", "cp1252"):
         for sep in (";", ",", "\t"):
             try:
                 tmp = pd.read_csv(io.BytesIO(raw), sep=sep, encoding=enc)
-                if tmp.shape[1] >= 2: return tmp
-            except Exception: continue
+                if tmp.shape[1] >= 2:
+                    return tmp
+            except Exception:
+                continue
     return None
+
 
 def _to_num(series):
     return pd.to_numeric(series.astype(str).str.replace(r"[\xa0\s]", "", regex=True).str.replace(",", ".", regex=False), errors="coerce").fillna(0.0)
+
 
 def parse_balance_pme(file_obj):
     name = getattr(file_obj, "name", "balance_pme_2025.csv")
     ym = re.search(r"(20[1-3]\d)", name)
     annee = ym.group(1) if ym else None
     df = _read_tabular_file(file_obj)
-    if df is None or df.empty: return None
+    if df is None or df.empty:
+        return None
 
     cols_l = {c: str(c).strip().lower() for c in df.columns}
     compte_col = next((c for c, cl in cols_l.items() if any(k in cl for k in ("compte", "article", "numero", "numéro"))), df.columns[0])
@@ -118,7 +219,8 @@ def parse_balance_pme(file_obj):
     is_69 = sum_p(["69"], "debit")
     tc = ach_60 + var_stock_603 + ext_61_62 + imp_63 + ms_64 + aut_65 + fin_66 + amo_681 + amo_exc_68 + is_69
 
-    if tp <= 0 and tc <= 0: return None
+    if tp <= 0 and tc <= 0:
+        return None
 
     stock_3 = sum_p(["3"], "debit") - sum_p(["3"], "credit")
     client_41 = sum_p(["41"], "debit") - sum_p(["41"], "credit")
@@ -141,11 +243,13 @@ def parse_balance_pme(file_obj):
         "fp_10_12": fp_10_12, "dette_16": max(0.0, dette_16), "tres_51": tres_51
     }
 
+
 # ==========================================
 # 3. GÉNÉRATEURS DE RAPPORTS PDF EXÉCUTIFS
 # ==========================================
 def _box(ax, x, y, w, h, fc="#ffffff", ec="#cbd5e1", lw=1.0, r=0.012):
     ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad=0,rounding_size={r}", facecolor=fc, edgecolor=ec, linewidth=lw, transform=ax.transAxes))
+
 
 def _draw_lines(ax, x, y_start, items, wrap_w=115, step_y=0.016, gap_item=0.005, fontsize=7.0, color="#1e293b", bold_prefix=False):
     y = y_start
@@ -157,16 +261,19 @@ def _draw_lines(ax, x, y_start, items, wrap_w=115, step_y=0.016, gap_item=0.005,
         y -= gap_item
     return y
 
+
 def _header_pdf(ax, titre_doc, sous_titre):
     ax.add_patch(Rectangle((0, 0.915), 1, 0.085, facecolor="#0f172a", transform=ax.transAxes))
     ax.add_patch(Rectangle((0, 0.911), 1, 0.004, facecolor="#2563eb", transform=ax.transAxes))
     ax.text(0.04, 0.962, titre_doc, color="white", fontsize=10.2, fontweight="bold", transform=ax.transAxes)
     ax.text(0.04, 0.930, sous_titre, color="#cbd5e1", fontsize=7.4, transform=ax.transAxes)
 
+
 def _footer_pdf(ax, gauche, page_txt):
     ax.plot([0.04, 0.96], [0.038, 0.038], color="#cbd5e1", lw=0.8, transform=ax.transAxes)
     ax.text(0.04, 0.020, gauche, fontsize=7.0, color="#64748b", transform=ax.transAxes)
     ax.text(0.96, 0.020, page_txt, ha="right", fontsize=7.0, fontweight="bold", color="#475569", transform=ax.transAxes)
+
 
 def build_pdf_ent_retro(ent, normes, ans_r, p_r, ebe_r, rn_r, bfr_r, tres_r, dette_r, tcma_p, tcma_ebe, ca_sal_r, mb_r, ms_r, atouts_txt, vig_txt):
     buf = io.BytesIO()
@@ -179,7 +286,7 @@ def build_pdf_ent_retro(ent, normes, ans_r, p_r, ebe_r, rn_r, bfr_r, tres_r, det
         tx_ebe_fin = (ebe_r[-1]/p_r[-1]*100) if p_r[-1] > 0 else 0
         tx_mb_fin = (mb_r[-1]/p_r[-1]*100) if p_r[-1] > 0 else 0
         levier_fin = (dette_r[-1] - tres_r[-1]) / max(0.01, ebe_r[-1])
-        
+
         kpis = [
             ("TCMA CHIFFRE D'AFFAIRES", f"+{tcma_p:.2f} % / an", "Rythme de croissance global", "#059669" if tcma_p > 0 else "#dc2626"),
             ("MARGE BRUTE (FIN)", f"{tx_mb_fin:.1f} %", f"Évolution EBE : {tcma_ebe:+.2f} %/an", "#2563eb"),
@@ -247,6 +354,7 @@ def build_pdf_ent_retro(ent, normes, ans_r, p_r, ebe_r, rn_r, bfr_r, tres_r, det
         plt.close(fig)
     return buf.getvalue()
 
+
 def build_pdf_ent_tbi(ent, normes, score, ca, ach_conso, ext_f, va, ms, ebe, fin_val, amo_val, is_val, rn, caf, client, fourn, stock, bfr, dso, dpo, dio, bfr_j, dette, treso, fp, seuil_r, mcv, synth_tbi):
     buf = io.BytesIO()
     fig = plt.figure(figsize=(8.27, 11.69), dpi=150)
@@ -289,7 +397,8 @@ def build_pdf_ent_tbi(ent, normes, score, ca, ach_conso, ext_f, va, ms, ebe, fin
     ]
     ys = 0.735
     for lbl, val, nrm, bld, col in sig_rows:
-        if bld: ax.add_patch(Rectangle((0.046, ys - 0.007), 0.488, 0.024, facecolor="#f1f5f9", transform=ax.transAxes))
+        if bld:
+            ax.add_patch(Rectangle((0.046, ys - 0.007), 0.488, 0.024, facecolor="#f1f5f9", transform=ax.transAxes))
         ax.text(0.052, ys, lbl, fontsize=6.8, fontweight="bold" if bld else "normal", color="#1e293b", transform=ax.transAxes)
         ax.text(0.420, ys, val, ha="right", fontsize=6.9, fontweight="bold" if bld else "normal", color=col, transform=ax.transAxes)
         ax.text(0.532, ys, nrm, ha="right", fontsize=6.4, color="#64748b", transform=ax.transAxes)
@@ -347,6 +456,7 @@ def build_pdf_ent_tbi(ent, normes, score, ca, ach_conso, ext_f, va, ms, ebe, fin
     fig.savefig(buf, format="pdf")
     plt.close(fig)
     return buf.getvalue()
+
 
 def build_pdf_ent_prospective(ent, normes, ppi_annuel, df_proj, fcf_30, feuille_route):
     buf = io.BytesIO()
@@ -421,32 +531,68 @@ def build_pdf_ent_prospective(ent, normes, ppi_annuel, df_proj, fcf_30, feuille_
     plt.close(fig)
     return buf.getvalue()
 
+
 # ==========================================
 # 4. INTERFACE DE PARAMÉTRAGE (BARRE LATÉRALE)
 # ==========================================
+sb_client = init_supabase_client()
 st.sidebar.markdown("## 🏢 Archétype Entreprise")
-secteur = st.sidebar.selectbox(
-    "Secteur d'activité",
-    [
-        "Services / Tertiaire",
-        "Commerce / Négoce",
-        "Industrie / Production",
-        "BTP / Construction",
-        "Hôtellerie / Restauration"
-    ]
-)
+if sb_client is not None:
+    st.sidebar.success(f"Sauvegarde active ({user_email})")
+else:
+    st.sidebar.info("Mode Démo Local actif")
+
+if "ent_version" not in st.session_state:
+    st.session_state.ent_version = 0
+v_key = st.session_state.ent_version
+
+# Gestionnaire de dossiers sauvegardés dans Supabase
+if sb_client is not None:
+    with st.sidebar.expander("💾 Mes dossiers enregistrés", expanded=False):
+        mes_dossiers = lister_dossiers_ent(sb_client, user_email)
+        if mes_dossiers:
+            noms_dispo = [d["nom_dossier"] for d in mes_dossiers]
+            choix_d = st.selectbox("Dossier sauvegardé :", noms_dispo, key="ent_sel_dossier")
+            dossier_sel = next(d for d in mes_dossiers if d["nom_dossier"] == choix_d)
+            c_ld, c_dl = st.columns(2)
+            if c_ld.button("📂 Charger", use_container_width=True, key="ent_btn_load"):
+                st.session_state.ent_loaded_data = dossier_sel.get("donnees") or {}
+                st.session_state.ent_use_loaded = True
+                st.session_state.ent_version = v_key + 1
+                st.rerun()
+            if c_dl.button("🗑️ Supprimer", use_container_width=True, key="ent_btn_del"):
+                supprimer_dossier_ent(sb_client, dossier_sel["id"])
+                st.success("Dossier supprimé.")
+                st.rerun()
+        else:
+            st.caption("Aucun dossier enregistré pour le moment.")
+
+loaded_data = st.session_state.get("ent_loaded_data") if st.session_state.get("ent_use_loaded") else None
+
+secteurs_opts = [
+    "Services / Tertiaire",
+    "Commerce / Négoce",
+    "Industrie / Production",
+    "BTP / Construction",
+    "Hôtellerie / Restauration",
+]
+def_secteur = loaded_data.get("secteur", secteurs_opts[0]) if loaded_data else secteurs_opts[0]
+idx_sec = secteurs_opts.index(def_secteur) if def_secteur in secteurs_opts else 0
+
+secteur = st.sidebar.selectbox("Secteur d'activité", secteurs_opts, index=idx_sec, key=f"ent_sec_{v_key}")
 normes_base = get_normes_pme(secteur)
-entreprise = st.sidebar.text_input("Nom de l'entreprise", "TechSolutions SAS")
+def_ent_nom = loaded_data.get("entreprise", "TechSolutions SAS") if loaded_data else "TechSolutions SAS"
+entreprise = st.sidebar.text_input("Nom de l'entreprise", def_ent_nom, key=f"ent_nom_{v_key}")
 
 with st.sidebar.expander("🎯 Normes Sectorielles (Banque de France)", expanded=False):
     st.caption("Ajustez ces repères pour affiner le scoring bancaire.")
     cn1, cn2 = st.columns(2)
-    n_ebe = cn1.number_input("Taux EBE cible (%)", value=float(normes_base["ebe_cible"]), step=1.0)
-    n_levier = cn2.number_input("Dette/EBE max (x)", value=float(normes_base["levier_dette_max"]), step=0.5)
+    n_ebe = cn1.number_input("Taux EBE cible (%)", value=float(loaded_data["n_ebe"]) if loaded_data and "n_ebe" in loaded_data else float(normes_base["ebe_cible"]), step=1.0, key=f"ent_nebe_{v_key}")
+    n_levier = cn2.number_input("Dette/EBE max (x)", value=float(loaded_data["n_levier"]) if loaded_data and "n_levier" in loaded_data else float(normes_base["levier_dette_max"]), step=0.5, key=f"ent_nlev_{v_key}")
     cn3, cn4 = st.columns(2)
-    n_dso = cn3.number_input("Délai Clients (DSO max)", value=int(normes_base["dso_max"]), step=5)
-    n_dpo = cn4.number_input("Délai Fourn. (DPO min)", value=int(normes_base["dpo_min"]), step=5)
-    n_dio = st.number_input("Rotation Stocks (DIO max)", value=int(normes_base["dio_max"]), step=5)
+    n_dso = cn3.number_input("Délai Clients (DSO max)", value=int(loaded_data["n_dso"]) if loaded_data and "n_dso" in loaded_data else int(normes_base["dso_max"]), step=5, key=f"ent_ndso_{v_key}")
+    n_dpo = cn4.number_input("Délai Fourn. (DPO min)", value=int(loaded_data["n_dpo"]) if loaded_data and "n_dpo" in loaded_data else int(normes_base["dpo_min"]), step=5, key=f"ent_ndpo_{v_key}")
+    n_dio = st.number_input("Rotation Stocks (DIO max)", value=int(loaded_data["n_dio"]) if loaded_data and "n_dio" in loaded_data else int(normes_base["dio_max"]), step=5, key=f"ent_ndio_{v_key}")
 
 normes = dict(normes_base)
 normes.update({
@@ -458,8 +604,10 @@ normes.update({
 })
 
 c_sb1, c_sb2 = st.sidebar.columns(2)
-effectif_etp = c_sb1.number_input("Effectif (ETP)", min_value=1.0, value=25.0, step=1.0)
-tx_tva = c_sb2.selectbox("TVA dominante (%)", [20.0, 10.0, 5.5, 0.0], index=0)
+effectif_etp = c_sb1.number_input("Effectif (ETP)", min_value=1.0, value=float(loaded_data["effectif_etp"]) if loaded_data and "effectif_etp" in loaded_data else 25.0, step=1.0, key=f"ent_etp_{v_key}")
+tva_opts = [20.0, 10.0, 5.5, 0.0]
+def_tva = float(loaded_data["tx_tva"]) if loaded_data and "tx_tva" in loaded_data else 20.0
+tx_tva = c_sb2.selectbox("TVA dominante (%)", tva_opts, index=tva_opts.index(def_tva) if def_tva in tva_opts else 0, key=f"ent_tva_{v_key}")
 
 st.sidebar.markdown("### 1. Ingestion FEC / Balance (2021-2025)")
 fichiers = st.sidebar.file_uploader("Importer balance ou FEC (.csv, .xlsx)", type=["csv", "xlsx", "xls"], accept_multiple_files=True)
@@ -467,7 +615,8 @@ balances_parsees = []
 if fichiers:
     for f in fichiers:
         rb = parse_balance_pme(f)
-        if rb: balances_parsees.append(rb)
+        if rb:
+            balances_parsees.append(rb)
 balances_parsees.sort(key=lambda x: x["annee"] or x["fichier"])
 source_reelle = len(balances_parsees) > 0
 
@@ -487,9 +636,25 @@ if source_reelle:
     d_fourn = dern["fourn_40"]
     d_stock = dern["stock_3"]
     d_dette = dern["dette_16"]
-    d_remb = dern["remb_16"] if dern["remb_16"] > 0 else 65000.0
+    d_remb = float(dern.get("remb_16") or 65000.0)
     d_tres = dern["tres_51"]
     d_fp = dern["fp_10_12"]
+elif loaded_data:
+    d_ca = float(loaded_data.get("ca_70", ca_base))
+    d_subv_expl = 0.0
+    d_ach = float(loaded_data.get("achats_conso", ca_base * (1.0 - mcv_cible) * 0.8))
+    d_ext = float(loaded_data.get("ext_61_62", ca_base * 0.15))
+    d_ms = float(loaded_data.get("ms_64", ca_base * 0.25))
+    d_amo = float(loaded_data.get("amo_68", ca_base * 0.04))
+    d_fin = float(loaded_data.get("fin_66", 15000.0))
+    d_is = float(loaded_data.get("is_69", 45000.0))
+    d_client = float(loaded_data.get("client_41", 0.0))
+    d_fourn = float(loaded_data.get("fourn_40", 0.0))
+    d_stock = float(loaded_data.get("stock_3", 0.0))
+    d_dette = float(loaded_data.get("dette_16", 450000.0))
+    d_remb = float(loaded_data.get("remb_16", 65000.0))
+    d_tres = float(loaded_data.get("tres_51", 120000.0))
+    d_fp = float(loaded_data.get("fonds_prop", 350000.0))
 else:
     d_ca = ca_base
     d_subv_expl = 0.0
@@ -508,25 +673,88 @@ else:
     d_fp = 350000.0
 
 st.sidebar.markdown("### 2. Données d'Exploitation (SIG)")
-ca_70 = st.sidebar.number_input("Chiffre d'Affaires HT (70) (€)", value=float(d_ca), step=50000.0)
-achats_conso = st.sidebar.number_input("Achats consommés (60 ± 603) (€)", value=float(d_ach), step=10000.0)
-ext_61_62 = st.sidebar.number_input("Charges externes (61-62) (€)", value=float(d_ext), step=10000.0)
-ms_64 = st.sidebar.number_input("Masse salariale (64) (€)", value=float(d_ms), step=25000.0)
-amo_68 = st.sidebar.number_input("Amortissements (681) (€)", value=float(d_amo), step=5000.0)
-fin_66 = st.sidebar.number_input("Frais financiers nets (66) (€)", value=float(d_fin), step=1000.0)
-is_69 = st.sidebar.number_input("Impôt sur les Sociétés (69) (€)", value=float(d_is), step=5000.0)
+ca_70 = st.sidebar.number_input("Chiffre d'Affaires HT (70) (€)", value=float(d_ca), step=50000.0, key=f"ent_ca_{v_key}")
+achats_conso = st.sidebar.number_input("Achats consommés (60 ± 603) (€)", value=float(d_ach), step=10000.0, key=f"ent_ach_{v_key}")
+ext_61_62 = st.sidebar.number_input("Charges externes (61-62) (€)", value=float(d_ext), step=10000.0, key=f"ent_ext_{v_key}")
+ms_64 = st.sidebar.number_input("Masse salariale (64) (€)", value=float(d_ms), step=25000.0, key=f"ent_ms_{v_key}")
+amo_68 = st.sidebar.number_input("Amortissements (681) (€)", value=float(d_amo), step=5000.0, key=f"ent_amo_{v_key}")
+fin_66 = st.sidebar.number_input("Frais financiers nets (66) (€)", value=float(d_fin), step=1000.0, key=f"ent_fin_{v_key}")
+is_69 = st.sidebar.number_input("Impôt sur les Sociétés (69) (€)", value=float(d_is), step=5000.0, key=f"ent_is_{v_key}")
 
 st.sidebar.markdown("### 3. Bilan & Besoin en Fonds de Roulement (BFR)")
-client_41 = st.sidebar.number_input("Créances Clients TTC (41) (€)", value=float(d_client), step=10000.0)
-fourn_40 = st.sidebar.number_input("Dettes Fournisseurs TTC (40) (€)", value=float(d_fourn), step=10000.0)
-stock_3 = st.sidebar.number_input("Valeur des Stocks (3) (€)", value=float(d_stock), step=10000.0)
-dette_16 = st.sidebar.number_input("Dette Financière Long Terme (16) (€)", value=float(d_dette), step=25000.0)
-remb_16 = st.sidebar.number_input("Remboursement annuel capital (€)", value=float(d_remb), step=5000.0)
-tres_51 = st.sidebar.number_input("Trésorerie Nette (50/51 - 519) (€)", value=float(d_tres), step=10000.0)
-fonds_prop = st.sidebar.number_input("Capitaux Propres (10/12) (€)", value=float(d_fp), step=25000.0)
+client_41 = st.sidebar.number_input("Créances Clients TTC (41) (€)", value=float(d_client), step=10000.0, key=f"ent_cli_{v_key}")
+fourn_40 = st.sidebar.number_input("Dettes Fournisseurs TTC (40) (€)", value=float(d_fourn), step=10000.0, key=f"ent_fou_{v_key}")
+stock_3 = st.sidebar.number_input("Valeur des Stocks (3) (€)", value=float(d_stock), step=10000.0, key=f"ent_sto_{v_key}")
+dette_16 = st.sidebar.number_input("Dette Financière Long Terme (16) (€)", value=float(d_dette), step=25000.0, key=f"ent_det_{v_key}")
+remb_16 = st.sidebar.number_input("Remboursement annuel capital (€)", value=float(d_remb), step=5000.0, key=f"ent_rem_{v_key}")
+tres_51 = st.sidebar.number_input("Trésorerie Nette (50/51 - 519) (€)", value=float(d_tres), step=10000.0, key=f"ent_tre_{v_key}")
+fonds_prop = st.sidebar.number_input("Capitaux Propres (10/12) (€)", value=float(d_fp), step=25000.0, key=f"ent_fp_{v_key}")
+
+if sb_client is not None:
+    st.sidebar.markdown("---")
+    if st.sidebar.button("💾 Enregistrer ce dossier", type="primary", use_container_width=True, key="ent_btn_save"):
+        payload_dossier = {
+            "secteur": secteur,
+            "entreprise": entreprise,
+            "n_ebe": float(n_ebe),
+            "n_levier": float(n_levier),
+            "n_dso": int(n_dso),
+            "n_dpo": int(n_dpo),
+            "n_dio": int(n_dio),
+            "effectif_etp": float(effectif_etp),
+            "tx_tva": float(tx_tva),
+            "ca_70": float(ca_70),
+            "achats_conso": float(achats_conso),
+            "ext_61_62": float(ext_61_62),
+            "ms_64": float(ms_64),
+            "amo_68": float(amo_68),
+            "fin_66": float(fin_66),
+            "is_69": float(is_69),
+            "client_41": float(client_41),
+            "fourn_40": float(fourn_40),
+            "stock_3": float(stock_3),
+            "dette_16": float(dette_16),
+            "remb_16": float(remb_16),
+            "tres_51": float(tres_51),
+            "fonds_prop": float(fonds_prop),
+        }
+        if sauvegarder_dossier_ent(sb_client, user_email, entreprise, payload_dossier):
+            st.sidebar.success(f"Dossier « {entreprise} » enregistré.")
+        else:
+            st.sidebar.warning("Impossible d'enregistrer le dossier.")
+
+if est_admin and sb_client is not None:
+    with st.sidebar.expander("🛡️ Admin — Tous les dossiers"):
+        try:
+            tous_adm = (
+                sb_client.table("sauvegardes_outils")
+                .select("id, owner_email, nom_dossier, updated_at")
+                .eq("plateforme_slug", "archetype_entreprise")
+                .order("updated_at", desc=True)
+                .execute()
+                .data
+                or []
+            )
+            if not tous_adm:
+                st.caption("Aucun dossier enregistré sur Archétype Entreprise.")
+            else:
+                df_adm = pd.DataFrame(tous_adm)[["owner_email", "nom_dossier"]].rename(
+                    columns={"owner_email": "Propriétaire", "nom_dossier": "Entreprise"}
+                )
+                st.dataframe(df_adm, use_container_width=True, hide_index=True)
+                libelles_adm = [f"{r['nom_dossier']} ({r['owner_email']})" for r in tous_adm]
+                cible_adm = st.selectbox("Purger un dossier :", libelles_adm, key="adm_purge_ent_sel")
+                if st.button("🗑️ Purger ce dossier", key="adm_purge_ent_btn"):
+                    idx_adm = libelles_adm.index(cible_adm)
+                    supprimer_dossier_ent(sb_client, tous_adm[idx_adm]["id"])
+                    st.success("Dossier purgé.")
+                    st.rerun()
+        except Exception as exc:
+            st.caption(f"Lecture admin indisponible : {exc}")
+
 
 # ==========================================
-# 4. CALCULS DU MOTEUR FINANCIER PME
+# 5. CALCULS DU MOTEUR FINANCIER PME
 # ==========================================
 marge_brute = ca_70 - achats_conso
 tx_marge_brute = (marge_brute / ca_70 * 100) if ca_70 > 0 else 0.0
@@ -557,8 +785,9 @@ s_bfr = 20 if bfr_jours <= normes["bfr_jours"] else max(0, int(20 - (bfr_jours -
 s_treso = 20 if tres_51 > 0 else 0
 health_score = min(100, s_ebe + s_levier + s_bfr + s_treso)
 
+
 # ==========================================
-# 5. VUE PRINCIPALE & ONGLETS
+# 6. VUE PRINCIPALE & ONGLETS
 # ==========================================
 st.title("Archétype Entreprise — DAF Externalisé & Pilotage BFR")
 badge_src = "Balances commerciales vérifiées" if source_reelle else "Modèle calibré"
@@ -570,15 +799,15 @@ with st.expander("📖 Guide du Dirigeant : Trésorerie, Rentabilité & Covenant
     with gp1:
         st.markdown("**1. Le Point Mort (Seuil de Rentabilité)**")
         st.markdown("""* **Principe :** Il faut payer les frais fixes (salaires, loyers, assurances) chaque mois, même sans CA. Le seuil de rentabilité est le chiffre d'affaires exact à atteindre pour que la marge sur les ventes couvre 100 % de ces frais fixes.
-* **Le levier :** Une fois ce point mort dépassé, chaque euro vendu supplémentaire va presque intégralement se transformer en bénéfice net.""")
+- **Le levier :** Une fois ce point mort dépassé, chaque euro vendu supplémentaire va presque intégralement se transformer en bénéfice net.""")
     with gp2:
         st.markdown("**2. Le BFR (Besoin en Fonds de Roulement)**")
         st.markdown("""* **Le piège de la croissance :** Quand le CA augmente, le stock et les créances clients (argent dehors) augmentent. L'entreprise doit financer ce décalage avant d'être payée. C'est le BFR.
-* **Cash immédiat :** Réduire de 5 jours le délai de paiement des clients (DSO) libère instantanément plusieurs milliers d'euros sur le compte bancaire.""")
+- **Cash immédiat :** Réduire de 5 jours le délai de paiement des clients (DSO) libère instantanément plusieurs milliers d'euros sur le compte bancaire.""")
     with gp3:
         st.markdown("**3. Covenants et Dette Nette / EBE**")
         st.markdown(f"""* **Capacité d'emprunt :** Le banquier ne regarde pas que le résultat net, il regarde l'EBE (la vraie performance opérationnelle).
-* **Levier :** `Dette Nette / EBE` (ici Max bancaire : **{normes['levier_dette_max']} x**). Si ce ratio est dépassé, la banque refusera un nouveau prêt pour des machines ou un rachat (LBO).""")
+- **Levier :** `Dette Nette / EBE` (ici Max bancaire : **{normes['levier_dette_max']} x**). Si ce ratio est dépassé, la banque refusera un nouveau prêt pour des machines ou un rachat (LBO).""")
 
 onglets = st.tabs([
     "📊 1. Rétrospective (Croissance & Marges)",
@@ -592,7 +821,7 @@ onglets = st.tabs([
 # ------------------------------------------
 with onglets[0]:
     st.subheader("D'où venons-nous ? Dynamique de croissance, Effet ciseau et Marges")
-    
+
     if len(balances_parsees) >= 2:
         ans_r = [b["annee"] or f"Ex.{i+1}" for i, b in enumerate(balances_parsees)]
         p_r = [b["ca_70"]/1e6 for b in balances_parsees]
@@ -634,8 +863,8 @@ with onglets[0]:
     with cg2:
         st.markdown("**2. BFR & Trésorerie (M€)**")
         df_bfr = pd.DataFrame({
-            "Exercice": ans_r, 
-            "BFR d'Exploitation": bfr_r, 
+            "Exercice": ans_r,
+            "BFR d'Exploitation": bfr_r,
             "Trésorerie Nette": tres_r
         }).set_index("Exercice")
         st.bar_chart(df_bfr, color=["#d97706", "#2563eb"])
@@ -643,12 +872,12 @@ with onglets[0]:
     df_retro_tbl = pd.DataFrame({
         "Indicateurs d'Exploitation & Rentabilité": [
             "Chiffre d'Affaires HT (M€)", "Marge Brute (M€)", f"Taux d'EBE (Cible {normes['ebe_cible']} %)",
-            "Masse Salariale / CA (%)", "Productivité : CA / Salarié (k€)", 
+            "Masse Salariale / CA (%)", "Productivité : CA / Salarié (k€)",
             f"BFR en jours de CA (Norme ~{normes['bfr_jours']} j)", "Dette Nette / EBE (x)"
         ],
         **{ans_r[i]: [
-            f"{p_r[i]:.2f}", f"{mb_r[i]:.2f}", f"{(ebe_r[i]/max(0.01,p_r[i])*100):.1f} %", 
-            f"{(ms_r[i]/max(0.01,p_r[i])*100):.1f} %", f"{ca_sal_r[i]:.0f} k€", 
+            f"{p_r[i]:.2f}", f"{mb_r[i]:.2f}", f"{(ebe_r[i]/max(0.01,p_r[i])*100):.1f} %",
+            f"{(ms_r[i]/max(0.01,p_r[i])*100):.1f} %", f"{ca_sal_r[i]:.0f} k€",
             f"{(bfr_r[i]/max(0.01,p_r[i])*365):.0f} j", f"{((dette_r[i]-tres_r[i])/max(0.01,ebe_r[i])):.1f} x"
         ] for i in range(len(ans_r))}
     })
@@ -680,7 +909,7 @@ with onglets[0]:
 # ------------------------------------------
 with onglets[1]:
     st.subheader("Où en est la structure ? Flash BFR, Cascade des SIG & Covenants Bancaires")
-    
+
     hs1, hs2 = st.columns([1, 2.5])
     with hs1:
         st.metric("SCORING BDF (Estimé)", f"{health_score} / 100", "Solide >= 75 | Vigilance 50-74")
@@ -763,7 +992,7 @@ with onglets[1]:
 # ------------------------------------------
 with onglets[2]:
     st.subheader("Le Simulateur PME : Optimisation Trésorerie & Point Mort en temps réel")
-    
+
     afficher_aide_pedagogique_onglet("Pilotage de la trésorerie et rentabilité au quotidien", [
         ("Le BFR (Besoin en Fonds de Roulement)", "C'est l'argent immobilisé par l'exploitation. Si le BFR augmente plus vite que le CA, l'entreprise peut faire faillite en pleine croissance par manque de cash."),
         ("DSO (Days Sales Outstanding)", "Délai moyen de paiement des clients. Chaque jour gagné libère de la trésorerie immédiate."),
@@ -772,21 +1001,21 @@ with onglets[2]:
 
     st.markdown("#### 1. Simulateur BFR : Cash libéré par l'optimisation des délais")
     st.caption("Ajustez les curseurs pour simuler l'impact d'une meilleure politique de recouvrement ou d'achat sur le compte en banque.")
-    
+
     sim1, sim2 = st.columns(2)
     var_dso = sim1.slider("Réduction du délai de paiement clients (DSO - en jours gagnés)", 0, int(max(10, dso)), 0)
     var_dpo = sim2.slider("Allongement du délai de règlement fournisseurs (DPO - en jours gagnés)", 0, 45, 0)
-    
+
     cash_gagne_clients = (var_dso / 365.0) * ca_ttc
     cash_gagne_fourn = (var_dpo / 365.0) * achats_ttc
     cash_total_libere = cash_gagne_clients + cash_gagne_fourn
     nouveau_bfr = bfr - cash_total_libere
-    
+
     c_sb1, c_sb2, c_sb3 = st.columns(3)
     c_sb1.metric("Cash libéré sur les Clients", f"+ {cash_gagne_clients:,.0f} €".replace(",", " "))
     c_sb2.metric("Cash libéré sur les Fournisseurs", f"+ {cash_gagne_fourn:,.0f} €".replace(",", " "))
     c_sb3.metric("NOUVELLE TRÉSORERIE NETTE", f"{(tres_51 + cash_total_libere):,.0f} €".replace(",", " "), f"BFR abaissé à {(nouveau_bfr/max(1,ca_70)*365):.0f} jours de CA")
-    
+
     if cash_total_libere > 0:
         st.success(f"💡 **Action DAF :** Mettre en place une procédure de relance client à J+5 et renégocier les conditions de paiement fournisseurs libérerait **{cash_total_libere:,.0f} €** de cash sans devoir faire un seul euro de vente supplémentaire.".replace(",", " "))
 
@@ -794,10 +1023,10 @@ with onglets[2]:
 
     st.markdown("#### 2. Simulateur Point Mort : Décisions d'Investissement & RH")
     st.caption("Ajustez vos charges pour voir à quelle date dans l'année l'entreprise devient rentable.")
-    
+
     cv_base = achats_conso + (ext_61_62 * 0.4)
     cf_base = ms_64 + amo_68 + (ext_61_62 * 0.6) + fin_66
-    
+
     sim3, sim4, sim5 = st.columns(3)
     ajout_embauche = sim3.number_input("Nouvelles embauches (Salaires + Charges €/an)", value=0, step=10000)
     ajout_loyer_equip = sim4.number_input("Nouveaux loyers / équipements fixes (€/an)", value=0, step=5000)
@@ -806,16 +1035,15 @@ with onglets[2]:
     ca_sim = ca_70 * (1 + hausse_prix_vente/100.0)
     cf_sim = cf_base + ajout_embauche + ajout_loyer_equip
     cv_sim = cv_base
-    
+
     mcv_sim = ca_sim - cv_sim
     tx_mcv_sim = (mcv_sim / ca_sim) if ca_sim > 0 else 0.0
     seuil_rentabilite_sim = (cf_sim / tx_mcv_sim) if tx_mcv_sim > 0 else 0.0
     point_mort_jours_sim = (seuil_rentabilite_sim / ca_sim * 365) if ca_sim > 0 else 365
-    
-    import datetime
+
     try:
         date_pm = (datetime.date(2025, 1, 1) + datetime.timedelta(days=int(point_mort_jours_sim)-1)).strftime("%d %B")
-    except:
+    except Exception:
         date_pm = "Jamais (Perte)"
 
     c_sr1, c_sr2, c_sr3 = st.columns(3)
@@ -861,9 +1089,9 @@ with onglets[3]:
 
     ans_p = ["2026", "2027", "2028", "2029", "2030"]
     emprunt_annuel = ppi_annuel * (emprunt_capex_pct / 100.0)
-    
+
     p_list, ebe_list, is_list, caf_list, bfr_list, fcf_list, det_list, tr_list, levier_list = [], [], [], [], [], [], [], [], []
-    
+
     curr_ca = ca_70 / 1e6
     curr_ach = achats_conso / 1e6
     curr_ext = ext_61_62 / 1e6
@@ -877,30 +1105,29 @@ with onglets[3]:
     taux_is = 0.25
 
     for _ in ans_p:
-        # P&L Projection
         curr_ca *= (1 + tx_ca_vol/100.0) * (1 + tx_ca_prix/100.0)
-        curr_ach *= (1 + tx_ca_vol/100.0) * (1 + tx_ach_proj/100.0) 
-        curr_ext *= (1 + tx_ca_vol/100.0 * 0.5) * (1 + tx_ach_proj/100.0) 
+        curr_ach *= (1 + tx_ca_vol/100.0) * (1 + tx_ach_proj/100.0)
+        curr_ext *= (1 + tx_ca_vol/100.0 * 0.5) * (1 + tx_ach_proj/100.0)
         curr_ms *= (1 + tx_ms_proj/100.0)
         curr_amo += ppi_annuel / duree_amo_capex
-        curr_fin += emprunt_annuel * 0.045 
-        
+        curr_fin += emprunt_annuel * 0.045
+
         curr_ebe = curr_ca - curr_ach - curr_ext - curr_ms
         curr_rex = curr_ebe - curr_amo
         curr_rcai = curr_rex - curr_fin
         curr_is = curr_rcai * taux_is if curr_rcai > 0 else 0.0
         curr_rn = curr_rcai - curr_is
         curr_caf = curr_rn + curr_amo
-        
+
         nouveau_bfr = (curr_ca / 365.0) * bfr_j_cible
         var_bfr = nouveau_bfr - curr_bfr
         curr_bfr = nouveau_bfr
-        
+
         curr_fcf = curr_caf - var_bfr - ppi_annuel
-        
+
         curr_det = max(0.0, curr_det - curr_remb + emprunt_annuel)
         curr_treso = curr_treso + curr_fcf + emprunt_annuel - curr_remb
-        
+
         curr_levier = (curr_det - curr_treso) / max(0.01, curr_ebe)
 
         p_list.append(round(curr_ca, 2))
@@ -927,7 +1154,6 @@ with onglets[3]:
     })
 
     kp1, kp2, kp3, kp4 = st.columns(4)
-    tcaf_30 = (caf_list[-1]/p_list[-1]*100)
     kp1.metric("EBE Projeté 2030", f"{ebe_list[-1]:.2f} M€", f"Marge : {(ebe_list[-1]/p_list[-1]*100):.1f} % (Cible {normes['ebe_cible']} %)", delta_color="normal" if (ebe_list[-1]/p_list[-1]*100) >= normes["ebe_cible"] else "inverse")
     kp2.metric("Free Cash-Flow Cumulé (5 ans)", f"{sum(fcf_list):.2f} M€", "Après impôts, CAPEX & var BFR", delta_color="normal" if sum(fcf_list) >= 0 else "inverse")
     kp3.metric("Levier Bancaire 2030", f"{levier_list[-1]:.1f} x", f"Dette Nette / EBE (Max {normes['levier_dette_max']} x)", delta_color="normal" if levier_list[-1] <= normes["levier_dette_max"] else "inverse")
